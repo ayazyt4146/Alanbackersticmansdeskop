@@ -11,15 +11,27 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import kotlin.math.sin
+import kotlin.random.Random
 
+/**
+ * Shimeji-like desktop pets. Each pet has its own small touchable window;
+ * the rest of the screen is not covered and remains usable.
+ */
 class StickFigureOverlayService : Service() {
-    private lateinit var windowManager: WindowManager
-    private var overlayView: StickFigureView? = null
+    private lateinit var wm: WindowManager
+    private val handler = Handler(Looper.getMainLooper())
+    private val pets = mutableListOf<Pet>()
+    private var screenW = 0
+    private var screenH = 0
+    private var frame = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -29,64 +41,161 @@ class StickFigureOverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            // Remove the overlay immediately; the notification action stays usable.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
+            stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
         }
-
         if (!android.provider.Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (pets.isEmpty()) startPets()
+        return START_NOT_STICKY
+    }
 
-        if (overlayView == null) {
-            windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            }
+    private fun startPets() {
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val metrics = resources.displayMetrics
+        screenW = metrics.widthPixels
+        screenH = metrics.heightPixels
+        val colors = intArrayOf(Color.rgb(255, 205, 75), Color.rgb(100, 210, 255), Color.rgb(255, 125, 160))
+        repeat(3) { i ->
+            val view = PetView(this, colors[i])
+            val size = (96 * metrics.density).toInt()
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                type,
-                // Never receive taps: Android must dispatch all touches underneath.
+                size, size,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                title = "Living Desktop characters"
+                x = 30 + i * (size + 24)
+                y = screenH / 3 + i * 90
+                title = "Living Desktop pet"
             }
-
-            overlayView = StickFigureView(this)
+            val pet = Pet(view, params, size, i)
+            view.onPetTouch = { event -> handlePetTouch(pet, event) }
             try {
-                windowManager.addView(overlayView, params)
+                wm.addView(view, params)
+                pets.add(pet)
             } catch (_: Exception) {
-                overlayView = null
-                stopSelf()
+                // If Android rejects an overlay, don't crash the service.
             }
         }
-        return START_STICKY
+        handler.post(tick)
+    }
+
+    private fun handlePetTouch(pet: Pet, event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pet.dragging = true
+                pet.downRawX = event.rawX
+                pet.downRawY = event.rawY
+                pet.startX = pet.params.x
+                pet.startY = pet.params.y
+                pet.dragMoved = false
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = (event.rawX - pet.downRawX).toInt()
+                val dy = (event.rawY - pet.downRawY).toInt()
+                if (kotlin.math.abs(dx) + kotlin.math.abs(dy) > 8) pet.dragMoved = true
+                if (pet.dragMoved) {
+                    pet.params.x = (pet.startX + dx).coerceIn(0, (screenW - pet.size).coerceAtLeast(0))
+                    pet.params.y = (pet.startY + dy).coerceIn(0, (screenH - pet.size).coerceAtLeast(0))
+                    safeUpdate(pet)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                pet.dragging = false
+                if (!pet.dragMoved) {
+                    pet.mode = when (pet.mode) {
+                        Mode.SLEEP -> Mode.SIT
+                        Mode.SIT -> Mode.WALK
+                        else -> Mode.JUMP
+                    }
+                    pet.modeUntil = System.currentTimeMillis() + 1200
+                    pet.view.invalidate()
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (pets.isEmpty()) return
+            frame++
+            val now = System.currentTimeMillis()
+            pets.forEach { pet ->
+                if (!pet.dragging) {
+                    if (now > pet.modeUntil) chooseNextMode(pet, now)
+                    val step = (3 + pet.index).toInt()
+                    when (pet.mode) {
+                        Mode.WALK -> {
+                            pet.params.x += pet.direction * step
+                            if (pet.params.x <= 0 || pet.params.x >= screenW - pet.size) {
+                                pet.direction *= -1
+                                pet.mode = Mode.CLIMB
+                                pet.modeUntil = now + 1800
+                            }
+                        }
+                        Mode.CLIMB -> {
+                            pet.params.y -= 2
+                            if (pet.params.y <= 8) {
+                                pet.params.y = 8
+                                pet.mode = Mode.HANG
+                                pet.modeUntil = now + 1600
+                            }
+                        }
+                        Mode.HANG -> {
+                            pet.params.y += if (frame % 2 == 0) 1 else 0
+                        }
+                        Mode.JUMP -> {
+                            pet.params.y = (pet.params.y - 5).coerceAtLeast(12)
+                        }
+                        Mode.SIT, Mode.SLEEP -> Unit
+                    }
+                    pet.params.x = pet.params.x.coerceIn(0, (screenW - pet.size).coerceAtLeast(0))
+                    pet.params.y = pet.params.y.coerceIn(0, (screenH - pet.size).coerceAtLeast(0))
+                    safeUpdate(pet)
+                    pet.view.mode = pet.mode
+                    pet.view.frame = frame
+                    pet.view.invalidate()
+                }
+            }
+            handler.postDelayed(this, 45)
+        }
+    }
+
+    private fun chooseNextMode(pet: Pet, now: Long) {
+        pet.mode = when (Random.nextInt(6)) {
+            0 -> Mode.WALK
+            1 -> Mode.CLIMB
+            2 -> Mode.HANG
+            3 -> Mode.SIT
+            4 -> Mode.SLEEP
+            else -> Mode.JUMP
+        }
+        pet.direction = if (Random.nextBoolean()) 1 else -1
+        pet.modeUntil = now + Random.nextLong(1800, 4200)
+    }
+
+    private fun safeUpdate(pet: Pet) {
+        try { wm.updateViewLayout(pet.view, pet.params) } catch (_: Exception) { }
     }
 
     override fun onDestroy() {
-        overlayView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {
-                // The system may already have removed the overlay.
-            }
+        handler.removeCallbacksAndMessages(null)
+        pets.forEach { pet ->
+            try { wm.removeView(pet.view) } catch (_: Exception) { }
         }
-        overlayView = null
+        pets.clear()
         super.onDestroy()
     }
 
@@ -94,120 +203,109 @@ class StickFigureOverlayService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Living Desktop karakterleri",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Ekranda dolaşan karakterlerin çalıştığını bildirir."
-            }
-            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
-                .createNotificationChannel(channel)
+            val channel = NotificationChannel(CHANNEL_ID, "Living Desktop", NotificationManager.IMPORTANCE_LOW)
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
         }
     }
 
     private fun buildNotification(): Notification {
-        val stopIntent = Intent(this, StickFigureOverlayService::class.java).apply {
-            action = ACTION_STOP
-        }
-        val stopPendingIntent = PendingIntent.getService(
-            this,
-            1,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return builder
-            .setContentTitle("Living Desktop aktif")
-            .setContentText("Çöp adamlar ekranında dolaşıyor.")
+        val stopIntent = Intent(this, StickFigureOverlayService::class.java).apply { action = ACTION_STOP }
+        val pending = PendingIntent.getService(this, 1, stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            Notification.Builder(this, CHANNEL_ID) else @Suppress("DEPRECATION") Notification.Builder(this)
+        return builder.setContentTitle("Living Desktop aktif")
+            .setContentText("Karakterlere dokunup sürükleyebilirsin.")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "Durdur", stopPendingIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Durdur", pending)
             .build()
     }
 
+    private fun stopForegroundCompat() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
+        else @Suppress("DEPRECATION") stopForeground(true)
+    }
+
+    private data class Pet(
+        val view: PetView,
+        val params: WindowManager.LayoutParams,
+        val size: Int,
+        val index: Int,
+        var mode: Mode = Mode.WALK,
+        var direction: Int = 1,
+        var modeUntil: Long = 0,
+        var dragging: Boolean = false,
+        var dragMoved: Boolean = false,
+        var downRawX: Float = 0f,
+        var downRawY: Float = 0f,
+        var startX: Int = 0,
+        var startY: Int = 0
+    )
+
+    private enum class Mode { WALK, CLIMB, HANG, SIT, SLEEP, JUMP }
+
+    private class PetView(context: android.content.Context, private val color: Int) : View(context) {
+        var onPetTouch: ((MotionEvent) -> Boolean)? = null
+        var mode: Mode = Mode.WALK
+        var frame: Int = 0
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeWidth = 5f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            style = Paint.Style.STROKE
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean = onPetTouch?.invoke(event) ?: false
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val bob = sin(frame / 5.0).toFloat() * if (mode == Mode.WALK) 3f else 0f
+            val head = 24f + bob
+            p.color = color
+            p.style = Paint.Style.STROKE
+            canvas.drawCircle(cx, head, 10f, p)
+            when (mode) {
+                Mode.SLEEP -> {
+                    canvas.drawLine(cx, head + 12, cx, head + 42, p)
+                    canvas.drawLine(cx, head + 28, cx - 18, head + 40, p)
+                    canvas.drawLine(cx, head + 28, cx + 18, head + 40, p)
+                    canvas.drawLine(cx, head + 42, cx - 16, head + 49, p)
+                    canvas.drawLine(cx, head + 42, cx + 16, head + 49, p)
+                    p.style = Paint.Style.FILL; p.color = Color.WHITE; p.textSize = 13f
+                    canvas.drawText("Zzz", cx + 13, head - 7, p)
+                }
+                Mode.SIT -> {
+                    canvas.drawLine(cx, head + 12, cx, head + 37, p)
+                    canvas.drawLine(cx, head + 22, cx - 17, head + 34, p)
+                    canvas.drawLine(cx, head + 22, cx + 17, head + 34, p)
+                    canvas.drawLine(cx, head + 37, cx - 18, head + 43, p)
+                    canvas.drawLine(cx - 18, head + 43, cx + 7, head + 43, p)
+                    canvas.drawLine(cx, head + 37, cx + 18, head + 43, p)
+                }
+                Mode.HANG, Mode.CLIMB -> {
+                    canvas.drawLine(cx, head + 12, cx, head + 42, p)
+                    canvas.drawLine(cx, head + 19, cx - 20, head + 2, p)
+                    canvas.drawLine(cx, head + 19, cx + 20, head + 2, p)
+                    canvas.drawLine(cx, head + 42, cx - 14, head + 52, p)
+                    canvas.drawLine(cx, head + 42, cx + 14, head + 52, p)
+                }
+                else -> {
+                    val swing = sin(frame / 3.0).toFloat() * 12f
+                    canvas.drawLine(cx, head + 12, cx, head + 43, p)
+                    canvas.drawLine(cx, head + 20, cx - 17, head + 31 + swing, p)
+                    canvas.drawLine(cx, head + 20, cx + 17, head + 31 - swing, p)
+                    canvas.drawLine(cx, head + 43, cx - 14 - swing, head + 59, p)
+                    canvas.drawLine(cx, head + 43, cx + 14 + swing, head + 59, p)
+                }
+            }
+        }
+    }
+
     companion object {
-        private const val CHANNEL_ID = "living_desktop_overlay"
+        private const val CHANNEL_ID = "living_desktop_shimeji"
         private const val NOTIFICATION_ID = 4146
         private const val ACTION_STOP = "com.ayazyt4146.livingdesktop.STOP_OVERLAY"
-    }
-}
-
-private class StickFigureView(context: android.content.Context) : View(context) {
-    private data class Walker(
-        var x: Float,
-        val yRatio: Float,
-        val speed: Float,
-        val color: Int,
-        val phase: Float
-    )
-
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-        style = Paint.Style.STROKE
-        strokeWidth = 5.5f
-    }
-
-    private val walkers = mutableListOf(
-        Walker(80f, 0.34f, 2.0f, Color.rgb(255, 205, 75), 0f),
-        Walker(260f, 0.58f, 1.45f, Color.rgb(100, 210, 255), 1.8f),
-        Walker(150f, 0.78f, 1.8f, Color.rgb(255, 125, 160), 3.2f)
-    )
-
-    private var tick = 0f
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
-        if (width <= 0 || height <= 0) return
-
-        tick += 0.12f
-        val minX = 35f
-        val maxX = (width - 35).coerceAtLeast(36).toFloat()
-
-        walkers.forEachIndexed { index, walker ->
-            walker.x += walker.speed
-            if (walker.x > maxX) walker.x = minX
-            val y = height * walker.yRatio
-            drawWalker(canvas, walker, y, tick + walker.phase, index)
-        }
-        postInvalidateDelayed(16)
-    }
-
-    private fun drawWalker(canvas: Canvas, walker: Walker, floorY: Float, time: Float, index: Int) {
-        val x = walker.x
-        val step = sin(time.toDouble()).toFloat() * 10f
-        val bob = sin((time * 2).toDouble()).toFloat() * 2.5f
-        val headY = floorY - 48f + bob
-        val bodyTop = headY + 15f
-        val bodyBottom = floorY - 17f
-
-        paint.color = walker.color
-        paint.strokeWidth = 5.5f
-        canvas.drawCircle(x, headY, 11f, paint)
-        canvas.drawLine(x, bodyTop, x, bodyBottom, paint)
-        canvas.drawLine(x, bodyTop + 9f, x - 15f, bodyTop + 23f + step * 0.35f, paint)
-        canvas.drawLine(x, bodyTop + 9f, x + 15f, bodyTop + 23f - step * 0.35f, paint)
-        canvas.drawLine(x, bodyBottom, x - 12f + step, floorY, paint)
-        canvas.drawLine(x, bodyBottom, x + 12f - step, floorY, paint)
-
-        paint.style = Paint.Style.FILL
-        paint.textSize = 12f
-        paint.color = Color.WHITE
-        val message = when (index) {
-            0 -> "Selam!"
-            1 -> "Nereye?"
-            else -> "Hehe"
-        }
-        if ((tick.toInt() + index * 3) % 90 < 35) {
-            canvas.drawText(message, x - 17f, headY - 20f, paint)
-        }
-        paint.style = Paint.Style.STROKE
     }
 }
